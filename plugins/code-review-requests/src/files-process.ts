@@ -15,5 +15,9 @@ export const systemFiles: Files = {
   async writeText(path, text) {
     await mkdir(dirname(path), { recursive: true })
     await writeFile(path, text, 'utf8')
+  },
+  async writeBytes(path, bytes) {
+    await mkdir(dirname(path), { recursive: true })
+    await writeFile(path, bytes)
   }
 }

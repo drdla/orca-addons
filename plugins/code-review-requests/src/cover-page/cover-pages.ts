@@ -6,8 +6,9 @@
 // it starts with a "Merge request updated" callout.
 //
 // It lives at `.orca-review/merge-request.md` in the worktree, beside the Agent Review's
-// findings.json. `.orca-review/` goes into the exclude file git reads for the worktree (for a
-// linked worktree, the main repo's `.git/info/exclude`), so Source Control never lists it.
+// findings.json, with the images uploaded to GitLab that it shows in `.orca-review/uploads/`.
+// `.orca-review/` goes into the exclude file git reads for the worktree (for a linked worktree,
+// the main repo's `.git/info/exclude`), so Source Control never lists it.
 import type { OrcaWorkerApi } from 'orca/worker'
 import { messageOf } from '../errors'
 import { redactError } from '../gitlab/http-response'
@@ -16,7 +17,9 @@ import type { Git } from '../seams/git'
 import type { GitLabAccess, GitLabTransport } from '../seams/gitlab'
 import { hostWorkspaceIdOf } from '../workspaces/host-workspace'
 import { REVIEW_FOLDER } from '../workspaces/review-folder'
+import { followUpOf, lastReviewOf, versionAt, type RestDiscussion, type RestVersion } from './follow-up'
 import {
+  imageUploadsOf,
   renderCoverPage,
   coverPageHeadOf,
   withUpdatedCallout,
@@ -29,6 +32,11 @@ import {
 const COVER_PAGE_PATH = `${REVIEW_FOLDER}/merge-request.md`
 const EXCLUDE_LINE = `${REVIEW_FOLDER}/`
 const DIFFS_PER_PAGE = 100
+const PER_PAGE = 100
+/** The most uploaded images downloaded for one page. */
+const MAX_IMAGES = 50
+/** GitLab lists threads oldest first: past this many pages, the newest are left out of the follow-up. */
+const MAX_DISCUSSION_PAGES = 20
 /** GitLab's diff limits keep an MR far below this; past it the page says the list is cut short. */
 const MAX_DIFF_PAGES = 50
 
@@ -100,7 +108,8 @@ export function createCoverPages(deps: {
       })
     ])
     await excludeReviewFolder(target.workspace.path)
-    const source: CoverPageSource = { projectPath: target.projectPath, headSha, ...gitLab }
+    const localUploads = await downloadImages(transport, target, gitLab)
+    const source: CoverPageSource = { projectPath: target.projectPath, headSha, ...gitLab, localUploads }
     await deps.files.writeText(pagePath(target), renderCoverPage(source))
   }
 
@@ -109,6 +118,39 @@ export function createCoverPages(deps: {
     if (target.mergeRequestHead === null) return
     const marked = withUpdatedCallout(page, target.mergeRequestHead)
     if (marked !== page) await deps.files.writeText(pagePath(target), marked)
+  }
+
+  /**
+   * Downloads the uploaded images the page shows (description and follow-up comments) into
+   * `.orca-review/uploads/`, where the page and an Agent Review can see them. Best effort: an
+   * image that fails, or past the first MAX_IMAGES, stays a link to GitLab.
+   */
+  async function downloadImages(
+    transport: GitLabTransport,
+    target: CoverPageTarget,
+    gitLab: Pick<CoverPageSource, 'mr' | 'followUp'>
+  ): Promise<Record<string, string>> {
+    const followUp = gitLab.followUp
+    const markdowns = [
+      gitLab.mr.description ?? '',
+      ...(followUp === null
+        ? []
+        : [...followUp.threads.flatMap((t) => [t.opening.body, ...t.replies.map((r) => r.body)]), ...followUp.others.map((n) => n.body)])
+    ]
+    const images = imageUploadsOf({ mr: gitLab.mr, projectPath: target.projectPath }, markdowns).slice(0, MAX_IMAGES)
+    const local: Record<string, string> = {}
+    await Promise.all(
+      images.map(async (image) => {
+        try {
+          const bytes = await transport.download(image.apiPath)
+          await deps.files.writeBytes(`${target.workspace.path}/${REVIEW_FOLDER}/${image.localPath}`, bytes)
+          local[image.url] = image.localPath
+        } catch {
+          // Stays a link to GitLab.
+        }
+      })
+    )
+    return local
   }
 
   async function excludeReviewFolder(worktreePath: string): Promise<void> {
@@ -142,11 +184,11 @@ export function createCoverPages(deps: {
   }
 }
 
-/** The MR and its changed files, via REST. */
+/** The MR, its changed files and, when you reviewed it before, what changed since, via REST. */
 async function fetchFromGitLab(
   transport: GitLabTransport,
   target: { projectPath: string; iid: number }
-): Promise<Pick<CoverPageSource, 'mr' | 'diffs' | 'diffsTruncated'>> {
+): Promise<Pick<CoverPageSource, 'mr' | 'diffs' | 'diffsTruncated' | 'followUp'>> {
   const base = `/projects/${encodeURIComponent(target.projectPath)}/merge_requests/${target.iid}`
   const allDiffs = async (): Promise<{ diffs: RestDiff[]; truncated: boolean }> => {
     const diffs: RestDiff[] = []
@@ -157,6 +199,31 @@ async function fetchFromGitLab(
     }
     return { diffs, truncated: true }
   }
-  const [mr, { diffs, truncated }] = await Promise.all([transport.rest<RestMergeRequest>('GET', base), allDiffs()])
-  return { mr, diffs, diffsTruncated: truncated }
+  const allDiscussions = async (): Promise<RestDiscussion[]> => {
+    const discussions: RestDiscussion[] = []
+    for (let page = 1; page <= MAX_DISCUSSION_PAGES; page++) {
+      const batch = await transport.rest<RestDiscussion[]>('GET', `${base}/discussions?page=${page}&per_page=${PER_PAGE}`)
+      discussions.push(...batch)
+      if (batch.length < PER_PAGE) break
+    }
+    return discussions
+  }
+  const [mr, { diffs, truncated }, user, discussions, versions] = await Promise.all([
+    transport.rest<RestMergeRequest>('GET', base),
+    allDiffs(),
+    transport.rest<{ username: string }>('GET', '/user'),
+    allDiscussions(),
+    transport.rest<RestVersion[]>('GET', `${base}/versions`)
+  ])
+  const reviewedAt = lastReviewOf(user.username, discussions)
+  if (reviewedAt === null) return { mr, diffs, diffsTruncated: truncated, followUp: null }
+  // The reviewed version's diffs, unless it is the latest: then nothing changed.
+  const reviewed = versionAt(versions, reviewedAt)
+  const isLatest = reviewed !== null && versions.every((v) => Date.parse(v.created_at) <= Date.parse(reviewed.created_at))
+  const reviewedDiffs =
+    reviewed === null || isLatest
+      ? null
+      : (await transport.rest<{ diffs: RestDiff[] }>('GET', `${base}/versions/${reviewed.id}`)).diffs
+  const followUp = followUpOf({ me: user.username, discussions, versions, reviewedAt, reviewedDiffs, latestDiffs: diffs })
+  return { mr, diffs, diffsTruncated: truncated, followUp }
 }

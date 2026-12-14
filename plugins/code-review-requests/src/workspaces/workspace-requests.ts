@@ -75,15 +75,20 @@ export function registerWorkspaceRequests(
   // started like any existing one. Once it is at the new commits, the new round has begun.
   orca.panels.handle('rr.startReview', async ({ url, withAgent }) =>
     changing(async () => {
+      // Its Review Cover Page is built afresh for "Changes since your last review", unless
+      // Update workspace just did; the author may have only answered comments.
+      let rebuildCoverPage = false
       if (options.rounds?.reRequested(url) != null) {
         const rr = options.reviewRequest(url)
         const workspace = await reviewActions.reviewWorkspace(url).catch(() => null)
+        rebuildCoverPage = true
         if (rr && workspace && options.heads.isBehind(workspace.path, rr.mergeRequestHead ?? null)) {
           await reviewActions.updateWorkspace(url)
+          rebuildCoverPage = false
         }
         await options.rounds.started(url)
       }
-      await reviewActions.startReview(url, withAgent)
+      await reviewActions.startReview(url, withAgent, { rebuildCoverPage })
     })
   )
   orca.panels.handle('rr.openWorkspace', async ({ url }) => {

@@ -84,6 +84,8 @@ export type FakeMergeRequest = {
   published: FakePublishedNote[]
   /** What `GET …/diffs` answers; none by default. */
   diffs: FakeDiff[]
+  /** Threads and comments as `GET …/discussions` lists them, besides my published notes. */
+  discussions: FakeDiscussion[]
   /** GitLab no longer shows it to the user (deleted, access lost). */
   hidden: boolean
   pipeline: PipelineStatus | null
@@ -93,12 +95,38 @@ export type FakeMergeRequest = {
   description: string
 }
 
-export type FakeVersion = { id: number; baseSha: string; startSha: string; headSha: string; createdAt: number }
+export type FakeVersion = {
+  id: number
+  baseSha: string
+  startSha: string
+  headSha: string
+  createdAt: number
+  /** What `GET …/versions/:id` answers as its diffs: the MR's diffs while it was the latest. */
+  diffs: FakeDiff[]
+}
+
+/** A note of a discussion (`GET …/discussions`); `position` makes it a diff note. */
+export type FakeDiscussionNote = {
+  author: string
+  body: string
+  /** When it was written (ms); defaults to now. */
+  createdAt?: number
+  system?: boolean
+  position?: { new_path: string; new_line: number | null } | null
+}
+export type FakeDiscussion = {
+  id: string
+  individual: boolean
+  notes: Required<FakeDiscussionNote>[]
+  resolvable: boolean
+  resolvedBy: string | null
+  resolvedAt: number | null
+}
 
 export type FakeDraftNote = { id: number; author: string; note: string; position: Json | null }
 export type FakeReview = { summary: string | null; reviewerState: string | null; notes: string[] }
-/** A published note; `position` makes it a diff note. */
-export type FakePublishedNote = { id: number; body: string; position: Json | null }
+/** A published note (mine); `position` makes it a diff note. */
+export type FakePublishedNote = { id: number; body: string; position: Json | null; createdAt?: number }
 /** One file of `GET …/diffs` (only the fields read). */
 export type FakeDiff = { old_path: string; new_path: string; diff: string; new_file?: boolean; deleted_file?: boolean }
 
@@ -133,6 +161,8 @@ export class FakeGitLab implements GitLabTransport {
   #nextSha = 1
   /** Personal access tokens this GitLab accepts, with their scopes (#25). */
   #tokens = new Map<string, string[]>()
+  /** Markdown uploads by `<project path>/uploads/<secret>/<filename>`. */
+  #uploads = new Map<string, Uint8Array>()
   /**
    * What `GET /personal_access_tokens/self` tells glab's own login: its scopes, or null for a
    * 404 (an OAuth login, which has no personal access token behind it).
@@ -184,6 +214,7 @@ export class FakeGitLab implements GitLabTransport {
       notes: [],
       published: [],
       diffs: [],
+      discussions: [],
       hidden: false,
       pipeline: seed.pipeline ?? null,
       approvalsRequired: seed.approvalsRequired ?? 0,
@@ -198,6 +229,9 @@ export class FakeGitLab implements GitLabTransport {
 
   approve(projectPath: string, iid: number, username = this.me): void {
     const mr = this.#find(projectPath, iid)
+    this.addDiscussion(projectPath, iid, [{ author: username, body: 'approved this merge request', system: true }], {
+      individual: true
+    })
     if (!mr.approvedBy.includes(username)) mr.approvedBy.push(username)
     mr.reviewStates[username] = 'APPROVED'
     this.#touch(mr)
@@ -280,9 +314,61 @@ export class FakeGitLab implements GitLabTransport {
     this.#find(projectPath, iid).failingPublish = how
   }
 
-  /** The files `GET …/diffs` lists for the MR. */
+  /** The files `GET …/diffs` lists for the MR, also the latest version's diffs. */
   setDiffs(projectPath: string, iid: number, diffs: FakeDiff[]): void {
-    this.#find(projectPath, iid).diffs = diffs
+    const mr = this.#find(projectPath, iid)
+    mr.diffs = diffs
+    mr.versions.at(-1)!.diffs = diffs
+  }
+
+  /** A thread (or, `individual`, a single comment) on the MR; answers its id. */
+  addDiscussion(
+    projectPath: string,
+    iid: number,
+    notes: FakeDiscussionNote[],
+    { individual = false, resolvable = !individual }: { individual?: boolean; resolvable?: boolean } = {}
+  ): string {
+    const mr = this.#find(projectPath, iid)
+    const id = `discussion-${this.#nextId++}`
+    mr.discussions.push({
+      id,
+      individual,
+      resolvable,
+      resolvedBy: null,
+      resolvedAt: null,
+      notes: notes.map((n) => ({
+        author: n.author,
+        body: n.body,
+        createdAt: n.createdAt ?? this.#clock.now(),
+        system: n.system ?? false,
+        position: n.position ?? null
+      }))
+    })
+    return id
+  }
+
+  /** A reply in a thread, now. */
+  reply(projectPath: string, iid: number, discussionId: string, author: string, body: string): void {
+    this.#discussion(projectPath, iid, discussionId).notes.push({
+      author,
+      body,
+      createdAt: this.#clock.now(),
+      system: false,
+      position: null
+    })
+  }
+
+  /** Resolves a thread, now. */
+  resolve(projectPath: string, iid: number, discussionId: string, by: string): void {
+    const d = this.#discussion(projectPath, iid, discussionId)
+    d.resolvedBy = by
+    d.resolvedAt = this.#clock.now()
+  }
+
+  #discussion(projectPath: string, iid: number, discussionId: string): FakeDiscussion {
+    const d = this.#find(projectPath, iid).discussions.find((x) => x.id === discussionId)
+    if (d === undefined) throw new Error(`No discussion ${discussionId}`)
+    return d
   }
 
   /** Reviews published with `bulk_publish` or a `/submit_review` note, oldest first. */
@@ -331,8 +417,22 @@ export class FakeGitLab implements GitLabTransport {
           return Promise.resolve(this.#personalAccessToken(this.#tokens.get(token)!) as never)
         }
         return this.rest(method, path, body)
+      },
+      download: (path) => {
+        this.#checkToken(token, path)
+        return this.download(path)
       }
     }
+  }
+
+  /** The author edits the MR description. */
+  setDescription(projectPath: string, iid: number, description: string): void {
+    this.#find(projectPath, iid).description = description
+  }
+
+  /** A file uploaded to the project, as a description links it: `/uploads/<secret>/<filename>`. */
+  addUpload(projectPath: string, secret: string, filename: string, bytes: Uint8Array): void {
+    this.#uploads.set(`${projectPath}/uploads/${secret}/${filename}`, bytes)
   }
 
   /** The next calls reject with these errors, one each, before calls succeed again. */
@@ -373,6 +473,15 @@ export class FakeGitLab implements GitLabTransport {
     this.requests.push({ operation: `${method} ${path}`, ...(body === undefined ? {} : { body }) })
     this.#maybeFail()
     return this.#route(method, path, (body ?? {}) as Record<string, Json>) as T
+  }
+
+  async download(path: string): Promise<Uint8Array> {
+    this.requests.push({ operation: `GET ${path}` })
+    this.#maybeFail()
+    const m = /^\/projects\/([^/]+)\/uploads\/([^/]+)\/([^/?]+)$/.exec(path)
+    const bytes = m ? this.#uploads.get(`${decodeURIComponent(m[1]!)}/uploads/${m[2]}/${decodeURIComponent(m[3]!)}`) : undefined
+    if (bytes === undefined) throw notFound(path)
+    return bytes
   }
 
   // --- internals ---------------------------------------------------------------------------
@@ -569,14 +678,14 @@ export class FakeGitLab implements GitLabTransport {
           mr.failingPublish = null
           if (failing === 'notes-published') {
             for (const d of mr.draftNotes.filter((d) => d.author === this.me)) {
-              mr.published.push({ id: this.#nextId++, body: d.note, position: d.position })
+              mr.published.push({ id: this.#nextId++, body: d.note, position: d.position, createdAt: this.#clock.now() })
             }
           }
           throw new GitLabError('rejected', `${this.host}: 500 Internal Server Error`, { status: 500 })
         }
         const summary = takesSummary && typeof body.note === 'string' ? body.note : null
         this.#publish(mr, summary, takesSummary && typeof body.reviewer_state === 'string' ? body.reviewer_state : null)
-        if (summary !== null) mr.published.push({ id: this.#nextId++, body: summary, position: null })
+        if (summary !== null) mr.published.push({ id: this.#nextId++, body: summary, position: null, createdAt: this.#clock.now() })
         return null
       }
       if (method === 'GET' && rest === '/diffs') {
@@ -600,6 +709,35 @@ export class FakeGitLab implements GitLabTransport {
           type: n.position === null ? null : 'DiffNote',
           ...(n.position === null ? {} : { position: n.position })
         }))
+      }
+      if (method === 'GET' && rest === '/discussions') {
+        // Paged like GitLab: `page` (from 1) and `per_page` (default 20), oldest first.
+        const params = new URLSearchParams(query)
+        const perPage = Number(params.get('per_page') ?? 20)
+        const page = Number(params.get('page') ?? 1)
+        return this.#restDiscussions(mr).slice((page - 1) * perPage, page * perPage)
+      }
+      const version = /^\/versions\/(\d+)$/.exec(rest)
+      if (method === 'GET' && version) {
+        const v = mr.versions.find((x) => x.id === Number(version[1]))
+        if (v === undefined) throw notFound(path)
+        return {
+          id: v.id,
+          head_commit_sha: v.headSha,
+          base_commit_sha: v.baseSha,
+          start_commit_sha: v.startSha,
+          created_at: new Date(v.createdAt).toISOString(),
+          merge_request_id: mr.id,
+          state: 'collected',
+          real_size: String(v.diffs.length),
+          commits: [],
+          diffs: v.diffs.map((d) => ({
+            renamed_file: false,
+            new_file: false,
+            deleted_file: false,
+            ...d
+          })) as unknown as Json
+        }
       }
       if (method === 'GET' && rest === '/versions') {
         return [...mr.versions].reverse().map((v) => ({
@@ -629,7 +767,7 @@ export class FakeGitLab implements GitLabTransport {
         const note = this.#restNote(mr, text) as { id: number }
         if (text !== '') {
           mr.notes.push(text)
-          mr.published.push({ id: note.id, body: text, position: null })
+          mr.published.push({ id: note.id, body: text, position: null, createdAt: this.#clock.now() })
         }
         return note
       }
@@ -646,7 +784,7 @@ export class FakeGitLab implements GitLabTransport {
     }
     const mine = mr.draftNotes.filter((d) => d.author === this.me && !fails(d))
     mr.draftNotes = mr.draftNotes.filter((d) => !mine.includes(d))
-    for (const d of mine) mr.published.push({ id: this.#nextId++, body: d.note, position: d.position })
+    for (const d of mine) mr.published.push({ id: this.#nextId++, body: d.note, position: d.position, createdAt: this.#clock.now() })
     mr.reviews.push({ summary, reviewerState, notes: mine.map((d) => d.note) })
     // Without a state GitLab leaves the one the drafts set (REVIEW_STARTED; seen on gitlab.com 19.7).
     if (reviewerState !== null && mr.reviewers.includes(this.me)) {
@@ -675,8 +813,61 @@ export class FakeGitLab implements GitLabTransport {
     }
   }
 
+  /** `GET …/discussions` in the documented shape: the seeded threads and my published notes, oldest first. */
+  #restDiscussions(mr: FakeMergeRequest): Json[] {
+    const user = (username: string) => ({ id: username === this.me ? FAKE_USER_ID : 1000, username, name: username })
+    const iso = (ms: number) => new Date(ms).toISOString()
+    const seeded = mr.discussions.map((d) => ({
+      at: d.notes[0]?.createdAt ?? 0,
+      json: {
+        id: d.id,
+        individual_note: d.individual,
+        notes: d.notes.map((n, i) => ({
+          id: i + 1,
+          type: n.position === null ? (d.individual ? null : 'DiscussionNote') : 'DiffNote',
+          body: n.body,
+          author: user(n.author),
+          created_at: iso(n.createdAt),
+          updated_at: iso(n.createdAt),
+          system: n.system,
+          noteable_type: 'MergeRequest',
+          resolvable: d.resolvable && !n.system,
+          resolved: d.resolvedBy !== null,
+          resolved_by: d.resolvedBy === null ? null : user(d.resolvedBy),
+          resolved_at: d.resolvedAt === null ? null : iso(d.resolvedAt),
+          ...(n.position === null ? {} : { position: { ...n.position, old_path: n.position.new_path, old_line: null } })
+        }))
+      }
+    }))
+    const published = mr.published.map((n) => ({
+      at: n.createdAt ?? 0,
+      json: {
+        id: `note-${n.id}`,
+        individual_note: n.position === null,
+        notes: [
+          {
+            id: n.id,
+            type: n.position === null ? null : 'DiffNote',
+            body: n.body,
+            author: user(this.me),
+            created_at: iso(n.createdAt ?? 0),
+            updated_at: iso(n.createdAt ?? 0),
+            system: false,
+            noteable_type: 'MergeRequest',
+            resolvable: n.position !== null,
+            resolved: false,
+            resolved_by: null,
+            resolved_at: null,
+            ...(n.position === null ? {} : { position: n.position })
+          }
+        ]
+      }
+    }))
+    return [...seeded, ...published].sort((a, b) => a.at - b.at).map((d) => d.json as unknown as Json)
+  }
+
   #addVersion(mr: FakeMergeRequest): void {
-    mr.versions.push({ id: this.#nextId++, ...mr.diffRefs, createdAt: this.#clock.now() })
+    mr.versions.push({ id: this.#nextId++, ...mr.diffRefs, createdAt: this.#clock.now(), diffs: mr.diffs })
   }
 
   #restMergeRequest(mr: FakeMergeRequest): Json {

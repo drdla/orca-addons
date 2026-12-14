@@ -7,6 +7,7 @@ export class FakeFiles implements Files {
   /** Every path written, in order. */
   readonly writes: string[] = []
   #files = new Map<string, string>()
+  #bytes = new Map<string, Uint8Array>()
   #failures: Error[] = []
 
   write(path: string, text: string): void {
@@ -31,6 +32,18 @@ export class FakeFiles implements Files {
   /** The file's text now, without counting as a read. */
   peek(path: string): string | null {
     return this.#files.get(path) ?? null
+  }
+
+  /** The bytes written to the file by writeBytes, without counting as a read. */
+  peekBytes(path: string): Uint8Array | null {
+    return this.#bytes.get(path) ?? null
+  }
+
+  async writeBytes(path: string, bytes: Uint8Array): Promise<void> {
+    this.writes.push(path)
+    const failure = this.#failures.shift()
+    if (failure) throw failure
+    this.#bytes.set(path, bytes)
   }
 
   async writeText(path: string, text: string): Promise<void> {

@@ -1,7 +1,7 @@
 // What the worker needs from outside Orca, injected so tests can swap in fakes
 // (src/fakes/index.ts → fakeDeps()). Build the real ones lazily: `orca plugin check` imports
 // and activates the real worker, so nothing here may spawn or reach the network on load.
-import { isExecutable, spawnGlab } from './gitlab/glab-process'
+import { isExecutable, spawnGlab, spawnGlabBytes } from './gitlab/glab-process'
 import { createGlabTransport, locateGlab } from './gitlab/glab-transport'
 import { createTokenTransport } from './gitlab/token-transport'
 import { loggedInHosts } from './gitlab/glab-auth-status'
@@ -39,6 +39,7 @@ export function realDeps(): Deps {
         ? createGlabTransport({
             host: connection.host,
             run: spawnGlab,
+            runBytes: spawnGlabBytes,
             locate: () => locateGlab(process.env, isExecutable, connection.glabPath)
           })
         : createTokenTransport({ host: connection.host, token: connection.token, fetch: globalThis.fetch }),

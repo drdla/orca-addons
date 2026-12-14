@@ -19,7 +19,7 @@ function stubFetch(...answers: Answer[]): { fetch: HttpFetch; calls: Call[] } {
     const next = answers.shift() ?? { status: 200, body: 'null' }
     if (next instanceof Error) throw next
     const headers = new Map(Object.entries(next.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]))
-    return { status: next.status, headers: { get: (name) => headers.get(name.toLowerCase()) ?? null }, text: async () => next.body ?? '' }
+    return { status: next.status, headers: { get: (name) => headers.get(name.toLowerCase()) ?? null }, text: async () => next.body ?? '', arrayBuffer: async () => new TextEncoder().encode(next.body ?? '').buffer as ArrayBuffer }
   }
   return { fetch, calls }
 }
@@ -151,4 +151,30 @@ test('the token never appears in an error message, whatever GitLab or the networ
     assert.ok(!(e.stack ?? '').includes(TOKEN))
     assert.match(e.message, /\[token\]/)
   }
+})
+
+test('download GETs the path with the token and resolves with the body as bytes', async () => {
+  const body = new Uint8Array([0x89, 0x50, 0x00, 0xff])
+  const calls: Call[] = []
+  const fetch: HttpFetch = async (url, init) => {
+    calls.push({ url, init })
+    return { status: 200, headers: { get: () => null }, text: async () => '', arrayBuffer: async () => body.buffer as ArrayBuffer }
+  }
+
+  const bytes = await transport(fetch).download('/projects/acme%2Fapi/uploads/abc/shot.png')
+
+  assert.deepEqual([...bytes], [...body])
+  assert.equal(calls[0]!.url, 'https://gitlab.example.com/api/v4/projects/acme%2Fapi/uploads/abc/shot.png')
+  assert.equal(calls[0]!.init.method, 'GET')
+  assert.equal(calls[0]!.init.headers['PRIVATE-TOKEN'], TOKEN)
+})
+
+test('a download GitLab refuses fails like any REST call, without the token in the message', async () => {
+  const { fetch } = stubFetch({ status: 404, body: '{"message":"404 Not found"}' })
+
+  const error = await failure(transport(fetch).download('/projects/1/uploads/abc/gone.png'))
+
+  assert.equal(error.kind, 'rejected')
+  assert.equal(error.status, 404)
+  assert.equal(error.message.includes(TOKEN), false)
 })

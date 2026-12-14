@@ -280,3 +280,27 @@ test('the changed-file list has every file of a merge request larger than one pa
   assert.match(page, /\| `f229\.ts` \| modified \| \+1 \| -0 \|/)
   await worker.deactivate()
 })
+
+test("the description's uploaded images are downloaded beside the page and shown there; one GitLab refuses stays a link", async () => {
+  const fakes = fakeDeps()
+  addReviewRequest(fakes)
+  const secret = '0123456789abcdef0123456789abcdef'
+  const missing = 'fedcba9876543210fedcba9876543210'
+  fakes.gitlab.setDescription(
+    'acme/api',
+    7,
+    `Before:\n\n![before](/uploads/${secret}/before.png)\n\nAfter: ![after](/uploads/${missing}/after.png)`
+  )
+  const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x00, 0xff])
+  fakes.gitlab.addUpload('acme/api', secret, 'before.png', png)
+  fakes.cli.addRepo(REPO)
+  const { worker } = await startWorker(fakes)
+
+  await worker.request('rr.startReview', { url: MR_URL, withAgent: false })
+
+  assert.deepEqual([...(fakes.files.peekBytes(`${WORKTREE}/.orca-review/uploads/${secret}/before.png`) ?? [])], [...png])
+  const page = fakes.files.peek(PAGE) ?? ''
+  assert.ok(page.includes(`![before](uploads/${secret}/before.png)`), page)
+  assert.ok(page.includes(`After: [Image: after](https://gitlab.example.com/acme/api/uploads/${missing}/after.png)`), page)
+  await worker.deactivate()
+})
