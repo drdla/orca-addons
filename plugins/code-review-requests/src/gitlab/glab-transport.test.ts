@@ -207,3 +207,44 @@ test('when glab gets no HTTP response at all (offline, DNS), the failure is Tran
   assert.equal(error.status, undefined)
   assert.match(error.message, /no such host/)
 })
+
+test('download runs glab api by path and keeps the body as bytes, even ones that are not text', async () => {
+  const body = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0a, 0x0a, 0x00, 0xff, 0x0d, 0x0a])
+  const head = new TextEncoder().encode('HTTP/2.0 200 OK\nContent-Type: image/png\r\n\r\n')
+  const calls: string[][] = []
+  const t = createGlabTransport({
+    host: 'gitlab.example.com',
+    run: stubGlab().run,
+    runBytes: async (_file, args) => {
+      calls.push(args)
+      return { exitCode: 0, stdout: new Uint8Array([...head, ...body]), stderr: '' }
+    },
+    locate: () => GLAB
+  })
+
+  const bytes = await t.download('/projects/acme%2Fapi/uploads/abc/shot.png')
+
+  assert.deepEqual([...bytes], [...body])
+  assert.deepEqual(calls, [
+    ['api', '--hostname', 'gitlab.example.com', '--include', '--method', 'GET', '/projects/acme%2Fapi/uploads/abc/shot.png']
+  ])
+})
+
+test('a download GitLab refuses fails like any REST call', async () => {
+  const t = createGlabTransport({
+    host: 'gitlab.example.com',
+    run: stubGlab().run,
+    runBytes: async () => ({
+      exitCode: 1,
+      stdout: new TextEncoder().encode(included('404 Not Found', '{"message":"404 Not found"}')),
+      stderr: ''
+    }),
+    locate: () => GLAB
+  })
+
+  const error = await failure(t.download('/projects/1/uploads/abc/gone.png'))
+
+  assert.equal(error.kind, 'rejected')
+  assert.equal(error.status, 404)
+  assert.match(error.message, /404 Not found/)
+})

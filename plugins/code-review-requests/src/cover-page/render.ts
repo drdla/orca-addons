@@ -39,6 +39,11 @@ export type CoverPageSource = {
   diffsTruncated: boolean
   /** What changed since your last review, or null when you haven't reviewed it before. */
   followUp: FollowUp | null
+  /**
+   * Uploaded images downloaded beside the page: absolute upload URL → path relative to the page.
+   * They show as images; other uploads stay links.
+   */
+  localUploads: Record<string, string>
 }
 
 export function renderCoverPage(source: CoverPageSource): string {
@@ -108,7 +113,7 @@ export function withUpdatedCallout(page: string, gitLabHead: string): string {
 
 function descriptionOf(source: CoverPageSource): string {
   const description = (source.mr.description ?? '').trim()
-  return description === '' ? '_No description._' : withUploadLinks(description, uploadBase(source))
+  return description === '' ? '_No description._' : withUploadLinks(description, uploadBase(source), source.localUploads)
 }
 
 // --- Changes since your last review ----------------------------------------------------------
@@ -122,7 +127,7 @@ const FILE_CHANGE: Record<FileSince['change'], string> = {
 
 function followUpLines(followUp: FollowUp, source: CoverPageSource): string[] {
   const base = uploadBase(source)
-  const quote = (body: string) => quoted(withUploadLinks(body.trim(), base))
+  const quote = (body: string) => quoted(withUploadLinks(body.trim(), base, source.localUploads))
   const reviewed = followUp.reviewed
   const compare =
     reviewed !== null && followUp.latestVersionId !== null && reviewed.versionId !== followUp.latestVersionId
@@ -188,7 +193,7 @@ function quoted(markdown: string): string {
 /** Where uploads resolve: the project's URL and the instance's (with any sub-path install). */
 type UploadBase = { project: string; instance: string }
 
-function uploadBase(source: CoverPageSource): UploadBase {
+function uploadBase(source: Pick<CoverPageSource, 'mr' | 'projectPath'>): UploadBase {
   const project = source.mr.web_url.replace(/\/-\/merge_requests\/.*$/, '')
   const suffix = `/${source.projectPath}`
   const instance = project.endsWith(suffix) ? project.slice(0, -suffix.length) : new URL(project).origin
@@ -216,15 +221,19 @@ const DEFINITION = /^( {0,3}\[([^\]]+)\]:\s*)<?(\S+?)>?(\s+(?:"[^"]*"|'[^']*'|\(
 const REFERENCE_IMAGE = /!\[([^\]]*)\](?:\[([^\]]*)\])?(?![[(])/g
 
 /**
- * GitLab uploads (`/uploads/<secret>/<file>`) need a GitLab login, so an image of one becomes a
- * link to it (`[Image: alt](…)`), and a relative link to one becomes absolute. Other images stay,
- * and so does anything in a fenced code block or a code span.
+ * GitLab uploads (`/uploads/<secret>/<file>`) need a GitLab login. An image of one shows the copy
+ * downloaded beside the page (`local`); without one it becomes a link to it (`[Image: alt](…)`).
+ * A relative link to one becomes absolute. Other images stay, and so does anything in a fenced
+ * code block or a code span.
  */
-function withUploadLinks(markdown: string, base: UploadBase): string {
-  const uploadLabels = new Set<string>()
+function withUploadLinks(markdown: string, base: UploadBase, local: Record<string, string>): string {
+  const uploadLabels = new Map<string, string>()
   for (const match of markdown.matchAll(DEFINITION)) {
-    if (uploadUrl(match[3]!, base) !== null) uploadLabels.add(normalizeLabel(match[2]!))
+    const absolute = uploadUrl(match[3]!, base)
+    if (absolute !== null) uploadLabels.set(normalizeLabel(match[2]!), absolute)
   }
+  const image = (alt: string, absolute: string) =>
+    local[absolute] !== undefined ? `![${alt}](${local[absolute]})` : `[${imageLabel(alt, absolute)}](${absolute})`
   return outsideCode(markdown, (prose) =>
     prose
       .replace(DEFINITION, (whole, start: string, _label: string, url: string, title: string | undefined) => {
@@ -233,11 +242,13 @@ function withUploadLinks(markdown: string, base: UploadBase): string {
       })
       .replace(MARKDOWN_IMAGE, (whole, alt: string, url: string) => {
         const absolute = uploadUrl(url, base)
-        return absolute === null ? whole : `[${imageLabel(alt, absolute)}](${absolute})`
+        return absolute === null ? whole : image(alt, absolute)
       })
       .replace(REFERENCE_IMAGE, (whole, alt: string, label: string | undefined) => {
         const key = normalizeLabel(label === undefined || label === '' ? alt : label)
-        if (!uploadLabels.has(key)) return whole
+        const absolute = uploadLabels.get(key)
+        if (absolute === undefined) return whole
+        if (local[absolute] !== undefined) return image(alt, absolute)
         return `[Image: ${alt}][${label === undefined || label === '' ? alt : label}]`
       })
       .replace(MARKDOWN_LINK, (whole, label: string, url: string, title: string) => {
@@ -247,9 +258,65 @@ function withUploadLinks(markdown: string, base: UploadBase): string {
       .replace(HTML_IMAGE, (tag) => {
         const src = attribute(tag, 'src')
         const absolute = src === null ? null : uploadUrl(src, base)
-        return absolute === null ? tag : `[${imageLabel(attribute(tag, 'alt') ?? '', absolute)}](${absolute})`
+        return absolute === null ? tag : image(attribute(tag, 'alt') ?? '', absolute)
       })
   )
+}
+
+/** An uploaded image to download: its absolute URL, the REST path that serves it, and where it goes. */
+export type ImageUpload = { url: string; apiPath: string; localPath: string }
+
+/**
+ * The uploaded images that `markdowns` show (not links to uploads), outside code: those the
+ * project uploads API serves, each once. `localPath` is relative to the page's folder.
+ */
+export function imageUploadsOf(source: Pick<CoverPageSource, 'mr' | 'projectPath'>, markdowns: string[]): ImageUpload[] {
+  const base = uploadBase(source)
+  const found = new Map<string, ImageUpload>()
+  const add = (url: string | null) => {
+    const absolute = url === null ? null : uploadUrl(url, base)
+    if (absolute === null || found.has(absolute)) return
+    const upload = imageUploadOf(absolute, base, source.projectPath)
+    if (upload !== null) found.set(absolute, upload)
+  }
+  for (const markdown of markdowns) {
+    const definitions = new Map<string, string>()
+    for (const match of markdown.matchAll(DEFINITION)) definitions.set(normalizeLabel(match[2]!), match[3]!)
+    outsideCode(markdown, (prose) => {
+      for (const match of prose.matchAll(MARKDOWN_IMAGE)) add(match[2]!)
+      for (const match of prose.matchAll(REFERENCE_IMAGE)) {
+        add(definitions.get(normalizeLabel(match[2] === undefined || match[2] === '' ? match[1]! : match[2])) ?? null)
+      }
+      for (const match of prose.matchAll(HTML_IMAGE)) add(attribute(match[0], 'src'))
+      return prose
+    })
+  }
+  return [...found.values()]
+}
+
+/** The project upload at `absolute`, or null for one the project API doesn't serve (a group's). */
+function imageUploadOf(absolute: string, base: UploadBase, projectPath: string): ImageUpload | null {
+  const inProject = absolute.startsWith(`${base.project}/uploads/`)
+  const byId = /\/-\/project\/(\d+)\/uploads\//.exec(absolute)
+  if (!inProject && byId === null) return null
+  const m = /\/uploads\/([0-9a-zA-Z]{16,64})\/([^/?#]+)$/.exec(absolute)
+  if (m === null) return null
+  const [, secret, file] = m as unknown as [string, string, string]
+  let name: string
+  try {
+    name = decodeURIComponent(file)
+  } catch {
+    name = file
+  }
+  // The name comes from the description: no folders, no hidden files, plain characters only.
+  const safe = name.replace(/[^\w.-]/g, '_').replace(/^\.+/, '_')
+  if (safe === '') return null
+  const project = inProject ? encodeURIComponent(projectPath) : byId![1]!
+  return {
+    url: absolute,
+    apiPath: `/projects/${project}/uploads/${secret}/${encodeURIComponent(name)}`,
+    localPath: `uploads/${secret}/${safe}`
+  }
 }
 
 function imageLabel(alt: string, url: string): string {

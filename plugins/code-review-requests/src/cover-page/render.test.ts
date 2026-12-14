@@ -1,7 +1,7 @@
 // The Review Cover Page (#55): what a merge request's GitLab REST answers render to. The fixtures
 // follow GitLab's documented shapes for GET …/merge_requests/:iid and …/diffs.
 import { assert, test } from 'orca/testing'
-import { renderCoverPage, withUpdatedCallout, type CoverPageSource, type RestDiff } from './render'
+import { imageUploadsOf, renderCoverPage, withUpdatedCallout, type CoverPageSource, type RestDiff } from './render'
 
 const HEAD = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678'
 
@@ -14,6 +14,7 @@ function source(extra: SourceChanges = {}): CoverPageSource {
     headSha: HEAD,
     diffsTruncated: false,
     followUp: null,
+    localUploads: {},
     mr: {
       iid: 7,
       title: 'Add login',
@@ -288,4 +289,67 @@ test('a follow-up round opens with the changes since your last review, then the 
   )
   assert.ok(page.includes('---\n\n## Description\n\nAdds a login form.'), page)
   assert.ok(page.indexOf('## Changes since your last review') < page.indexOf('## Changed files (1)'), page)
+})
+
+const S1 = '0123456789abcdef0123456789abcdef'
+const S2 = 'fedcba9876543210fedcba9876543210'
+const S3 = 'aaaaaaaaaaaaaaaabbbbbbbbbbbbbbbb'
+
+test('the uploaded images a description shows are found once each, with the REST path that serves them', () => {
+  const description = [
+    `![shot](/uploads/${S1}/screen%20shot.png) and again ![](/uploads/${S1}/screen%20shot.png)`,
+    `<img src="/-/project/42/uploads/${S2}/pasted.png">`,
+    `![ref][r]`,
+    `A link, not an image: [log](/uploads/${S3}/build.log)`,
+    '`![code](/uploads/cccccccccccccccccccccccccccccccc/x.png)`',
+    '![elsewhere](https://img.shields.io/badge/x.svg)',
+    `![sneaky](/uploads/${S3}/..%2F..%2Fetc%2Fpasswd)`,
+    '',
+    `[r]: /uploads/${S3}/diagram.png`
+  ].join('\n')
+
+  const images = imageUploadsOf(source({ mr: { description } }), [description])
+
+  assert.deepEqual(images, [
+    {
+      url: `https://gitlab.example.com/acme/api/uploads/${S1}/screen%20shot.png`,
+      apiPath: `/projects/acme%2Fapi/uploads/${S1}/screen%20shot.png`,
+      localPath: `uploads/${S1}/screen_shot.png`
+    },
+    {
+      url: `https://gitlab.example.com/acme/api/uploads/${S3}/diagram.png`,
+      apiPath: `/projects/acme%2Fapi/uploads/${S3}/diagram.png`,
+      localPath: `uploads/${S3}/diagram.png`
+    },
+    {
+      url: `https://gitlab.example.com/-/project/42/uploads/${S2}/pasted.png`,
+      apiPath: `/projects/42/uploads/${S2}/pasted.png`,
+      localPath: `uploads/${S2}/pasted.png`
+    },
+    {
+      url: `https://gitlab.example.com/acme/api/uploads/${S3}/..%2F..%2Fetc%2Fpasswd`,
+      apiPath: `/projects/acme%2Fapi/uploads/${S3}/..%2F..%2Fetc%2Fpasswd`,
+      localPath: `uploads/${S3}/__.._etc_passwd`
+    }
+  ])
+})
+
+test('an uploaded image downloaded beside the page shows inline; one that was not stays a link', () => {
+  const description = [
+    `Inline: ![shot](/uploads/${S1}/shot.png){width=600}`,
+    `Pasted: <img src="/uploads/${S2}/pasted.png" alt="pasted">`,
+    `Missing: ![gone](/uploads/${S3}/gone.png)`
+  ].join('\n')
+  const base = 'https://gitlab.example.com/acme/api/uploads'
+
+  const page = renderCoverPage(
+    source({
+      mr: { description },
+      localUploads: { [`${base}/${S1}/shot.png`]: `uploads/${S1}/shot.png`, [`${base}/${S2}/pasted.png`]: `uploads/${S2}/pasted.png` }
+    })
+  )
+
+  assert.ok(page.includes(`Inline: ![shot](uploads/${S1}/shot.png)\n`), page)
+  assert.ok(page.includes(`Pasted: ![pasted](uploads/${S2}/pasted.png)\n`), page)
+  assert.ok(page.includes(`Missing: [Image: gone](${base}/${S3}/gone.png)`), page)
 })

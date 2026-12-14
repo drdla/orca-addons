@@ -7,7 +7,12 @@ import { GitLabError, type GitLabTransport, type HttpMethod, type Json } from '.
 import { errorTextOf, parseBody, redact, retryAfter } from './http-response'
 
 export type FetchInit = { method: string; headers: Record<string, string>; body?: string; signal?: AbortSignal }
-export type FetchResponse = { status: number; headers: { get(name: string): string | null }; text(): Promise<string> }
+export type FetchResponse = {
+  status: number
+  headers: { get(name: string): string | null }
+  text(): Promise<string>
+  arrayBuffer(): Promise<ArrayBuffer>
+}
 /** The slice of `fetch` the transport uses; the real global fetch fits it. */
 export type HttpFetch = (url: string, init: FetchInit) => Promise<FetchResponse>
 
@@ -26,35 +31,48 @@ export function createTokenTransport(options: TokenTransportOptions): GitLabTran
   const fail = (kind: GitLabError['kind'], message: string, details: ConstructorParameters<typeof GitLabError>[2] = {}) =>
     new GitLabError(kind, redact(message, token), details)
 
-  async function call(url: string, method: HttpMethod, body: Json | undefined): Promise<{ status: number; body: unknown }> {
+  /** Sends the request and reads its body with `read`; no answer at all is transient. */
+  async function exchange<B>(
+    url: string,
+    method: HttpMethod,
+    body: Json | undefined,
+    read: (response: FetchResponse) => Promise<B>
+  ): Promise<{ response: FetchResponse; content: B }> {
     const headers: Record<string, string> = { 'PRIVATE-TOKEN': token, Accept: 'application/json' }
     if (body !== undefined) headers['Content-Type'] = 'application/json'
-    let response: FetchResponse
-    let text: string
     try {
-      response = await fetch(url, {
+      const response = await fetch(url, {
         method,
         headers,
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
         signal: AbortSignal.timeout(timeoutMs)
       })
-      text = await response.text()
+      return { response, content: await read(response) }
     } catch (e) {
       throw fail('transient', `No response from ${host}: ${describe(e)}`)
     }
-    const parsed = parseBody(text)
+  }
+
+  async function call(url: string, method: HttpMethod, body: Json | undefined): Promise<{ status: number; body: unknown }> {
+    const { response, content } = await exchange(url, method, body, (r) => r.text())
+    const parsed = parseBody(content)
     const { status } = response
     if (status >= 200 && status < 300) return { status, body: parsed }
+    throw failure(response, parsed)
+  }
 
+  /** The GitLabError for a non-2xx answer. */
+  function failure(response: FetchResponse, parsed: unknown): GitLabError {
+    const { status } = response
     const message = `${host}: ${errorTextOf(parsed) ?? `HTTP ${status}`}`
     if (status === 401) {
-      throw fail('needs-you', `${message}. The token was rejected (expired or revoked).`, { status, reason: 'token-rejected' })
+      return fail('needs-you', `${message}. The token was rejected (expired or revoked).`, { status, reason: 'token-rejected' })
     }
     if (status === 429 || status >= 500) {
       const retryAfterMs = retryAfter((name) => response.headers.get(name) ?? undefined)
-      throw fail('transient', message, { status, ...(retryAfterMs === undefined ? {} : { retryAfterMs }) })
+      return fail('transient', message, { status, ...(retryAfterMs === undefined ? {} : { retryAfterMs }) })
     }
-    throw fail('rejected', message, { status })
+    return fail('rejected', message, { status })
   }
 
   return {
@@ -66,6 +84,12 @@ export function createTokenTransport(options: TokenTransportOptions): GitLabTran
     },
     async rest<T>(method: HttpMethod, path: string, body?: Json): Promise<T> {
       return (await call(`https://${host}/api/v4${path}`, method, body)).body as T
+    },
+    async download(path: string): Promise<Uint8Array> {
+      const { response, content } = await exchange(`https://${host}/api/v4${path}`, 'GET', undefined, (r) => r.arrayBuffer())
+      const bytes = new Uint8Array(content)
+      if (response.status >= 200 && response.status < 300) return bytes
+      throw failure(response, parseBody(new TextDecoder().decode(bytes)))
     }
   }
 }

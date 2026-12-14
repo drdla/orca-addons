@@ -18,6 +18,11 @@ export interface GitLabTransport {
    * (`null` for an empty body).
    */
   rest<T>(method: HttpMethod, path: string, body?: Json): Promise<T>
+  /**
+   * GETs a REST path whose body is a file, such as an upload of a merge request description
+   * (`/projects/:id/uploads/:secret/:filename`), and resolves with its bytes. Fails like rest().
+   */
+  download(path: string): Promise<Uint8Array>
 }
 
 /**

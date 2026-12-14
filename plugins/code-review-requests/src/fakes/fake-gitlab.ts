@@ -161,6 +161,8 @@ export class FakeGitLab implements GitLabTransport {
   #nextSha = 1
   /** Personal access tokens this GitLab accepts, with their scopes (#25). */
   #tokens = new Map<string, string[]>()
+  /** Markdown uploads by `<project path>/uploads/<secret>/<filename>`. */
+  #uploads = new Map<string, Uint8Array>()
   /**
    * What `GET /personal_access_tokens/self` tells glab's own login: its scopes, or null for a
    * 404 (an OAuth login, which has no personal access token behind it).
@@ -415,8 +417,22 @@ export class FakeGitLab implements GitLabTransport {
           return Promise.resolve(this.#personalAccessToken(this.#tokens.get(token)!) as never)
         }
         return this.rest(method, path, body)
+      },
+      download: (path) => {
+        this.#checkToken(token, path)
+        return this.download(path)
       }
     }
+  }
+
+  /** The author edits the MR description. */
+  setDescription(projectPath: string, iid: number, description: string): void {
+    this.#find(projectPath, iid).description = description
+  }
+
+  /** A file uploaded to the project, as a description links it: `/uploads/<secret>/<filename>`. */
+  addUpload(projectPath: string, secret: string, filename: string, bytes: Uint8Array): void {
+    this.#uploads.set(`${projectPath}/uploads/${secret}/${filename}`, bytes)
   }
 
   /** The next calls reject with these errors, one each, before calls succeed again. */
@@ -457,6 +473,15 @@ export class FakeGitLab implements GitLabTransport {
     this.requests.push({ operation: `${method} ${path}`, ...(body === undefined ? {} : { body }) })
     this.#maybeFail()
     return this.#route(method, path, (body ?? {}) as Record<string, Json>) as T
+  }
+
+  async download(path: string): Promise<Uint8Array> {
+    this.requests.push({ operation: `GET ${path}` })
+    this.#maybeFail()
+    const m = /^\/projects\/([^/]+)\/uploads\/([^/]+)\/([^/?]+)$/.exec(path)
+    const bytes = m ? this.#uploads.get(`${decodeURIComponent(m[1]!)}/uploads/${m[2]}/${decodeURIComponent(m[3]!)}`) : undefined
+    if (bytes === undefined) throw notFound(path)
+    return bytes
   }
 
   // --- internals ---------------------------------------------------------------------------

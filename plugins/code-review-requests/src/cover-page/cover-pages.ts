@@ -6,8 +6,9 @@
 // it starts with a "Merge request updated" callout.
 //
 // It lives at `.orca-review/merge-request.md` in the worktree, beside the Agent Review's
-// findings.json. `.orca-review/` goes into the exclude file git reads for the worktree (for a
-// linked worktree, the main repo's `.git/info/exclude`), so Source Control never lists it.
+// findings.json, with the images uploaded to GitLab that it shows in `.orca-review/uploads/`.
+// `.orca-review/` goes into the exclude file git reads for the worktree (for a linked worktree,
+// the main repo's `.git/info/exclude`), so Source Control never lists it.
 import type { OrcaWorkerApi } from 'orca/worker'
 import { messageOf } from '../errors'
 import { redactError } from '../gitlab/http-response'
@@ -18,6 +19,7 @@ import { hostWorkspaceIdOf } from '../workspaces/host-workspace'
 import { REVIEW_FOLDER } from '../workspaces/review-folder'
 import { followUpOf, lastReviewOf, versionAt, type RestDiscussion, type RestVersion } from './follow-up'
 import {
+  imageUploadsOf,
   renderCoverPage,
   coverPageHeadOf,
   withUpdatedCallout,
@@ -31,6 +33,8 @@ const COVER_PAGE_PATH = `${REVIEW_FOLDER}/merge-request.md`
 const EXCLUDE_LINE = `${REVIEW_FOLDER}/`
 const DIFFS_PER_PAGE = 100
 const PER_PAGE = 100
+/** The most uploaded images downloaded for one page. */
+const MAX_IMAGES = 50
 /** GitLab lists threads oldest first: past this many pages, the newest are left out of the follow-up. */
 const MAX_DISCUSSION_PAGES = 20
 /** GitLab's diff limits keep an MR far below this; past it the page says the list is cut short. */
@@ -104,7 +108,8 @@ export function createCoverPages(deps: {
       })
     ])
     await excludeReviewFolder(target.workspace.path)
-    const source: CoverPageSource = { projectPath: target.projectPath, headSha, ...gitLab }
+    const localUploads = await downloadImages(transport, target, gitLab)
+    const source: CoverPageSource = { projectPath: target.projectPath, headSha, ...gitLab, localUploads }
     await deps.files.writeText(pagePath(target), renderCoverPage(source))
   }
 
@@ -113,6 +118,39 @@ export function createCoverPages(deps: {
     if (target.mergeRequestHead === null) return
     const marked = withUpdatedCallout(page, target.mergeRequestHead)
     if (marked !== page) await deps.files.writeText(pagePath(target), marked)
+  }
+
+  /**
+   * Downloads the uploaded images the page shows (description and follow-up comments) into
+   * `.orca-review/uploads/`, where the page and an Agent Review can see them. Best effort: an
+   * image that fails, or past the first MAX_IMAGES, stays a link to GitLab.
+   */
+  async function downloadImages(
+    transport: GitLabTransport,
+    target: CoverPageTarget,
+    gitLab: Pick<CoverPageSource, 'mr' | 'followUp'>
+  ): Promise<Record<string, string>> {
+    const followUp = gitLab.followUp
+    const markdowns = [
+      gitLab.mr.description ?? '',
+      ...(followUp === null
+        ? []
+        : [...followUp.threads.flatMap((t) => [t.opening.body, ...t.replies.map((r) => r.body)]), ...followUp.others.map((n) => n.body)])
+    ]
+    const images = imageUploadsOf({ mr: gitLab.mr, projectPath: target.projectPath }, markdowns).slice(0, MAX_IMAGES)
+    const local: Record<string, string> = {}
+    await Promise.all(
+      images.map(async (image) => {
+        try {
+          const bytes = await transport.download(image.apiPath)
+          await deps.files.writeBytes(`${target.workspace.path}/${REVIEW_FOLDER}/${image.localPath}`, bytes)
+          local[image.url] = image.localPath
+        } catch {
+          // Stays a link to GitLab.
+        }
+      })
+    )
+    return local
   }
 
   async function excludeReviewFolder(worktreePath: string): Promise<void> {
