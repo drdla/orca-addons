@@ -50,7 +50,7 @@ export const MANUAL_SECTIONS: readonly { title?: string; paragraphs: readonly st
     title: 'Clean up after review',
     paragraphs: [
       'Ended reviews move to Done. "Delete Workspace" deletes the workspace and its branch at once, without asking.',
-      'When the author re-requests your review, it goes back to Todo marked "Follow-up", with what you did last time. "Start Review" reuses its workspace if it still has one, moved to the new commits.',
+      'When the author re-requests your review, it goes back to Todo marked "Follow-up", with what you did last time. "Start Review" reuses its workspace if it still has one, moved to the new commits. Its cover page then starts with "Changes since your last review": the files changed since, and the replies to your comments.',
       'Clean workspaces are removed automatically after 2 days.'
     ]
   }

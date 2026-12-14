@@ -49,7 +49,11 @@ export type ReviewActions = {
    */
   reviewWorkspace(url: string): Promise<ReviewWorkspaceView>
   /** Creates (or reuses) the Review Workspace, then starts an Agent Review if `withAgent`. */
-  startReview(url: string, withAgent: boolean): Promise<void>
+  /**
+   * `rebuildCoverPage`: build the Review Cover Page afresh even when it is for the workspace's
+   * commit, as a follow-up round needs (its "Changes since your last review" are newer).
+   */
+  startReview(url: string, withAgent: boolean, options?: { rebuildCoverPage?: boolean }): Promise<void>
   openWorkspace(url: string): Promise<void>
   runAgentReview(url: string): Promise<void>
   /** Opens the Review Cover Page, building it first if the workspace has none (#55). */
@@ -212,7 +216,7 @@ export function createReviewActions(deps: ReviewActionsDeps): ReviewActions {
     await deps.host.call('workspace.open', { workspaceId: await hostWorkspaceId(worktree) })
   }
 
-  async function startReview(rr: ReviewRequestView, withAgent: boolean): Promise<void> {
+  async function startReview(rr: ReviewRequestView, withAgent: boolean, rebuildCoverPage: boolean): Promise<void> {
     const index = listed(await deps.workspaces.refresh())
     let worktree = findReviewWorkspace(index, rr)
     const existed = worktree !== null
@@ -230,7 +234,9 @@ export function createReviewActions(deps: ReviewActionsDeps): ReviewActions {
     // The Review Cover Page (#55) is built first, because the Agent Review reads it (#56); a page
     // that fails doesn't hold the agent back. The page opens last: the tab in front.
     const target = coverPageTarget(worktree, rr)
-    const page = await settle(deps.coverPages.ensure(target))
+    const page = await settle(
+      existed && rebuildCoverPage ? deps.coverPages.rebuild(target) : deps.coverPages.ensure(target)
+    )
     // Not focused: the Review Cover Page opens in front afterwards.
     const agent = withAgent ? await settle(agentReview(worktree, rr, existed, false)) : null
     const problems: string[] = []
@@ -383,9 +389,9 @@ export function createReviewActions(deps: ReviewActionsDeps): ReviewActions {
       const worktree = await existingWorkspace(rr)
       return { id: worktree.id, name: worktree.displayName, path: worktree.path }
     },
-    async startReview(url, withAgent) {
+    async startReview(url, withAgent, options) {
       const rr = reviewRequestOf(url)
-      return exclusive(rr, 'Start Review', () => startReview(rr, withAgent))
+      return exclusive(rr, 'Start Review', () => startReview(rr, withAgent, options?.rebuildCoverPage === true))
     },
     async openWorkspace(url) {
       const rr = reviewRequestOf(url)

@@ -1,7 +1,9 @@
 // The Review Cover Page (#55): a read-only Markdown snapshot of a merge request that a Review
 // Workspace opens in Orca's main view, with everything to read before the code: title,
 // description and the changed-file list. Pure: GitLab's REST answers in, Markdown out.
-// Discussion threads and Agent Findings are left out on purpose.
+// Agent Findings are left out on purpose. In a follow-up round (follow-up.ts) it starts with
+// "Changes since your last review": the files changed since and the responses to your comments.
+import type { FileSince, FollowUp } from './follow-up'
 
 /** `GET /projects/:id/merge_requests/:iid`, only the fields read. */
 export type RestMergeRequest = {
@@ -35,6 +37,8 @@ export type CoverPageSource = {
   diffs: RestDiff[]
   /** True when GitLab had more diff pages than were read. */
   diffsTruncated: boolean
+  /** What changed since your last review, or null when you haven't reviewed it before. */
+  followUp: FollowUp | null
 }
 
 export function renderCoverPage(source: CoverPageSource): string {
@@ -43,6 +47,7 @@ export function renderCoverPage(source: CoverPageSource): string {
   const page = [
     `# ${text(mr.title)}`,
     '',
+    ...(source.followUp === null ? [] : [...followUpLines(source.followUp, source), '## Description', '']),
     descriptionOf(source),
     '',
     `## Changed files (${diffs.length}${source.diffsTruncated ? ' shown' : ''})`,
@@ -104,6 +109,78 @@ export function withUpdatedCallout(page: string, gitLabHead: string): string {
 function descriptionOf(source: CoverPageSource): string {
   const description = (source.mr.description ?? '').trim()
   return description === '' ? '_No description._' : withUploadLinks(description, uploadBase(source))
+}
+
+// --- Changes since your last review ----------------------------------------------------------
+
+const FILE_CHANGE: Record<FileSince['change'], string> = {
+  changed: 'changed',
+  added: 'newly changed',
+  reverted: 'no longer changed',
+  unknown: 'may have changed (GitLab left out its diff)'
+}
+
+function followUpLines(followUp: FollowUp, source: CoverPageSource): string[] {
+  const base = uploadBase(source)
+  const quote = (body: string) => quoted(withUploadLinks(body.trim(), base))
+  const reviewed = followUp.reviewed
+  const compare =
+    reviewed !== null && followUp.latestVersionId !== null && reviewed.versionId !== followUp.latestVersionId
+      ? ` [Compare with the latest version in GitLab](${source.mr.web_url}/diffs?diff_id=${followUp.latestVersionId}&start_sha=${reviewed.headSha}).`
+      : ''
+  const at = reviewed === null ? '' : ` at commit ${code(reviewed.headSha.slice(0, 8))}`
+  const lines = [
+    '## Changes since your last review',
+    '',
+    `You last reviewed this merge request on ${followUp.reviewedAt.slice(0, 10)}${at}.${compare}`,
+    ''
+  ]
+
+  const files = followUp.files
+  lines.push(`### Files changed since then${files === null ? '' : ` (${files.length})`}`, '')
+  if (files === null) {
+    lines.push("GitLab has no version of the merge request from your last review, so they can't be told.", '')
+  } else if (files.length === 0) {
+    lines.push('None: no new commits change the merge request.', '')
+  } else {
+    lines.push(
+      "A file is listed when its change differs from the one you reviewed, so a rebase alone doesn't list the target branch's changes.",
+      '',
+      '| File | Since your last review |',
+      '| --- | --- |',
+      ...files.map((f) => `| ${code(f.path)} | ${FILE_CHANGE[f.change]} |`),
+      ''
+    )
+  }
+
+  lines.push(`### Responses to your comments (${followUp.threads.length})`, '')
+  if (followUp.threads.length === 0) lines.push('No replies, and no open threads of yours.', '')
+  for (const thread of followUp.threads) {
+    const status = thread.resolvedBy !== null ? `resolved by ${text(thread.resolvedBy)}` : thread.open ? 'open' : null
+    const heading = [thread.location === null ? 'General comment' : code(thread.location), status].filter((s) => s !== null)
+    lines.push(`#### ${heading.join(' · ')}`, '')
+    lines.push(thread.opening.mine ? 'You wrote:' : `${text(thread.opening.author)} wrote:`, '', quote(thread.opening.body), '')
+    if (thread.replies.length === 0) lines.push('_No reply since your last note._', '')
+    for (const reply of thread.replies) lines.push(`**${text(reply.author)}** replied:`, '', quote(reply.body), '')
+  }
+
+  if (followUp.others.length > 0) {
+    lines.push(`### Other new comments (${followUp.others.length})`, '')
+    for (const note of followUp.others) {
+      const where = note.location === null ? '' : ` on ${code(note.location)}`
+      lines.push(`**${text(note.author)}**${where}:`, '', quote(note.body), '')
+    }
+  }
+  lines.push('---', '')
+  return lines
+}
+
+/** Markdown as a blockquote, blank lines included. */
+function quoted(markdown: string): string {
+  return markdown
+    .split('\n')
+    .map((line) => (line === '' ? '>' : `> ${line}`))
+    .join('\n')
 }
 
 // --- Uploads -----------------------------------------------------------------------------------

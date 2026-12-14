@@ -13,6 +13,7 @@ function source(extra: SourceChanges = {}): CoverPageSource {
     projectPath: 'acme/api',
     headSha: HEAD,
     diffsTruncated: false,
+    followUp: null,
     mr: {
       iid: 7,
       title: 'Add login',
@@ -222,4 +223,69 @@ test('a changed-file list cut short by the page limit says so', () => {
   const page = renderCoverPage(source({ diffsTruncated: true }))
   assert.ok(page.includes('## Changed files (1 shown)'), page)
   assert.ok(page.includes('The list is cut short: GitLab has more changed files than the page shows.'), page)
+})
+
+test('a follow-up round opens with the changes since your last review, then the whole merge request', () => {
+  const reviewedHead = '2222222222222222222222222222222222222222'
+  const page = renderCoverPage(
+    source({
+      headSha: '1111111111111111111111111111111111111111',
+      followUp: {
+        reviewedAt: '2026-12-02T10:00:00.000Z',
+        reviewed: { versionId: 4, headSha: reviewedHead },
+        latestVersionId: 9,
+        files: [{ path: 'src/login.ts', change: 'changed' }],
+        threads: [
+          {
+            location: 'src/login.ts:12',
+            opening: { author: 'Me', body: 'Rename this', createdAt: '', mine: true },
+            replies: [{ author: 'Ada', body: 'Done.\n\nSee ![shot](/uploads/abc/shot.png)', createdAt: '' }],
+            resolvedBy: 'Ada',
+            open: false
+          }
+        ],
+        others: []
+      }
+    })
+  )
+
+  assert.ok(
+    page.startsWith(
+      [
+        '# Add login',
+        '',
+        UPDATED_CALLOUT,
+        '',
+        '## Changes since your last review',
+        '',
+        'You last reviewed this merge request on 2026-12-02 at commit `22222222`. ' +
+          `[Compare with the latest version in GitLab](https://gitlab.example.com/acme/api/-/merge_requests/7/diffs?diff_id=9&start_sha=${reviewedHead}).`,
+        '',
+        '### Files changed since then (1)',
+        ''
+      ].join('\n')
+    ),
+    page
+  )
+  assert.ok(page.includes('| `src/login.ts` | changed |'), page)
+  assert.ok(
+    page.includes(
+      [
+        '#### `src/login.ts:12` · resolved by Ada',
+        '',
+        'You wrote:',
+        '',
+        '> Rename this',
+        '',
+        '**Ada** replied:',
+        '',
+        '> Done.',
+        '>',
+        '> See [Image: shot](https://gitlab.example.com/acme/api/uploads/abc/shot.png)'
+      ].join('\n')
+    ),
+    page
+  )
+  assert.ok(page.includes('---\n\n## Description\n\nAdds a login form.'), page)
+  assert.ok(page.indexOf('## Changes since your last review') < page.indexOf('## Changed files (1)'), page)
 })
